@@ -23,6 +23,17 @@
 #' @param cachePath directory to cache results - likely cachePath(sim) if running inside a simulation
 #' @param nthreads number of CPU threads used by `xgboost`, both when tuning (via `caret`) and when fitting.
 #'    `NULL` or `NA` uses `.defaultThreads()`, which leaves cores free for other users.
+#' @param groups optional vector, one value per row of `dat` (e.g. the plot id). Rows of a group are
+#'    always in the same fold, for tuning, early stopping and testing, so a model is never tested on a
+#'    plot it was fitted to. Ignored with time-ordered folds.
+#' @param earlyStopFraction fraction of each fold's training data (whole groups, if `groups` is
+#'    given) set aside to decide when to stop boosting. The test fold is not used for this, so its
+#'    predictions are out of sample.
+#'
+#' @details Each fold's model is fitted on the other folds only and predicts its own fold, so the
+#'    pooled `valData` are out-of-sample predictions. Hyperparameters are tuned once, by `caret`, with
+#'    folds made the same way (grouped), on all the data; this leaves a small optimism in the
+#'    out-of-sample fit, as a fully nested cross-validation would be far slower.
 #'
 #' @return a list (one entry per fold) of lists with:
 #'   * `$mod`: fitted model
@@ -36,7 +47,7 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
                        eval_metric = c("auc", "rmse", "logloss"),
                        objective = NULL, interaction_constraints = NULL, SHAPthresh = 0,
                        figDir = NULL, 
-                       cachePath = NULL, nthreads = NULL) {
+                       cachePath = NULL, nthreads = NULL, groups = NULL, earlyStopFraction = 0.1) {
 
   nthreads <- .resolveThreads(nthreads)
 
@@ -48,6 +59,9 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
             userTags = c("gmcsDataPrep", "xgboostFit", "modelMatrix")) # Creates dummy variables
   
   dat <- as.data.table(dat)
+  if (!is.null(groups) && length(groups) != nrow(dat))
+    stop("`groups` must have one value per row of `dat` (", nrow(dat), "); got ", length(groups),
+         ". Were rows with missing values dropped?")
   
   ## a year column only orders the time-ordered folds below; it is dropped, so it is not a predictor
   yearColname <- grep("year", colnames(dat), ignore.case = TRUE, value = TRUE)
@@ -65,27 +79,40 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
   # it will be a totally different sequence; but it will be the same sequence
   # if number of rows doesn't change
   
-  indexNames <- c("allData", "evalData")
-  
+  ## each fold: rows to fit on (`train`) and rows to predict (`test`); they never overlap
   if (length(yearColname)) {
     crossValType <- "time-ordered"
     times <- unique(dat[[yearColname]])
     testLength <- 3
     initialWindow <- length(times) - testLength - nFolds + 1
-    trainIndexK <- caret::createTimeSlices(times, initialWindow = initialWindow, testLength, fixedWindow = FALSE)
-    trainIndexK <- Map(tr = trainIndexK$train, te = trainIndexK$test, function(tr, te) {
-      allData <- which(dat[[yearColname]] %in% times[c(tr, te)])
-      evalData <- which(dat[[yearColname]] %in% times[te])
-      list(allData, evalData) |> setNames(indexNames)
+    slices <- caret::createTimeSlices(times, initialWindow = initialWindow, testLength, fixedWindow = FALSE)
+    folds <- Map(tr = slices$train, te = slices$test, function(tr, te) {
+      list(train = which(dat[[yearColname]] %in% times[tr]), test = which(dat[[yearColname]] %in% times[te]))
     })
+    groups <- NULL
   } else {
-    crossValType <- "crossValidation"
-    ## create folds and make a list with indices of full dataset and each fold
-    trainIndexK <- caret::createFolds(dat[[colnamesResp]], k = nFolds, list = TRUE, returnTrain = FALSE)
-    trainIndexK <- Map(tr = trainIndexK, function(tr) {
-      list(seq(NROW(dat)), tr) |> setNames(indexNames)
-    })
+    crossValType <- if (is.null(groups)) "crossValidation" else "groupedCrossValidation"
+    testFolds <- if (is.null(groups)) {
+      caret::createFolds(dat[[colnamesResp]], k = nFolds, list = TRUE, returnTrain = FALSE)
+    } else {
+      lapply(caret::groupKFold(groups, k = nFolds), function(tr) setdiff(seq_len(nrow(dat)), tr))
+    }
+    folds <- lapply(testFolds, function(te) list(train = setdiff(seq_len(nrow(dat)), te), test = te))
   }
+  nFolds <- length(folds)
+  ## within each fold's training rows, set aside whole groups (or rows) for early stopping
+  folds <- lapply(folds, function(f) {
+    if (is.null(groups)) {
+      es <- f$train[stats::runif(length(f$train)) < earlyStopFraction]
+    } else {
+      g <- unique(groups[f$train])
+      esGroups <- g[stats::runif(length(g)) < earlyStopFraction]
+      es <- f$train[groups[f$train] %in% esGroups]
+    }
+    c(f, list(fit = setdiff(f$train, es), earlyStop = es))
+  })
+  message("runXGBOOST: ", crossValType, ", ", nFolds, " folds; early stopping on ",
+          round(100 * earlyStopFraction), "% of each fold's training ", if (is.null(groups)) "rows" else "groups")
   
   ## sample columns after setting seed for caching (if different, then cache is triggered)
   colOrder <- setdiff(colnames(dat), c(yearColname))
@@ -99,7 +126,8 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
                          colnamesResp = colnamesResp,
                          figDir, 
                          cachePath = cachePath,
-                         nthreads = nthreads) |>
+                         nthreads = nthreads,
+                         groups = groups) |>
     # nthreads does not change the result, so it should not invalidate the cache
     Cache(cachePath = cachePath, userTags = c("gmcsDataPrep", "xgboostFit", "tuneXGBoost"),
           omitArgs = "nthreads")
@@ -109,11 +137,12 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
   
   st <- system.time(
     mm <- pmap(
-      list(dataFolds = trainIndexK, kFold = seq(nFolds)),
+      list(dataFolds = folds, kFold = seq(nFolds)),
       function(dataFolds, kFold) {
-        ## get row IDs for training data (allData) and testing data
-        allDataIDs <- dataFolds[[indexNames[[1]]]]
-        testIDs <- dataFolds[[indexNames[[2]]]]   ## eval data
+        ## fit on `fit`, stop early on `earlyStop` (both from the training folds), predict `test`
+        allDataIDs <- c(dataFolds$fit, dataFolds$earlyStop)
+        testIDs <- dataFolds$test
+        esIDs <- dataFolds$earlyStop
         dig2 <- .robustDigest(dataFolds)
         
         # xgboost objects do not save with `qs` ... must be `rds`
@@ -133,8 +162,8 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
                              , interaction_constraints = interaction_constraints
                              # , objective = "reg:tweedie" ## no improvements
                              , nthread = nthreads
-                             ## rows of `x`, not of `dat`: time-ordered folds train on a subset
-                             , eval_set = match(testIDs, allDataIDs),
+                             ## rows of `x`, not of `dat`; xgboost excludes them from fitting
+                             , eval_set = match(esIDs, allDataIDs),
                              , monitor_training = TRUE
                              , eval_metric = eval_metric,
                              , early_stopping_rounds = 100
@@ -229,7 +258,7 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
 #'
 #' @inheritParams runXGBOOST
 #' @importFrom reproducible Cache
-.tunexgboost <- function(dig, dat, colnamesResp, figDir, cachePath, nthreads = 1L) {
+.tunexgboost <- function(dig, dat, colnamesResp, figDir, cachePath, nthreads = 1L, groups = NULL) {
   ## needs caret with xgboost 3.x support (topepo/caret#1543, which fixed #1412): on GitHub, not
   ## yet on CRAN
   savePlot <- FALSE
@@ -254,6 +283,8 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
   xgb_trcontrol <- caret::trainControl(
     method = "cv",
     number = 5,
+    ## grouped folds, so tuning is not rewarded for fitting plots it is then scored on
+    index = if (is.null(groups)) NULL else caret::groupKFold(groups, k = 5),
     verboseIter = TRUE,
     returnData = FALSE,
     returnResamp = "final",

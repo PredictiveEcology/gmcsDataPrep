@@ -136,3 +136,39 @@ test_that(".defaultThreads() and .resolveThreads() count cores within R's free c
   expect_identical(unique(unlist(asked)), "connections")
   expect_length(asked, 2L)
 })
+
+test_that("runXGBOOST(): grouped folds keep each group in one fold, and test rows are never fitted", {
+  skip_on_cran()
+  local_fixed_tuning()
+  dat <- fake_psp(150L)
+  groups <- rep(sprintf("plot%02d", 1:30), each = 5)
+  out <- runXGBOOST(dat, nFolds = 3, colnamesResp = "logGrowth", eval_metric = "rmse", groups = groups)
+  expect_folds(out, 3L)
+  ## every row is predicted exactly once, out of sample
+  expect_equal(sum(vapply(out, function(f) nrow(f$valData), integer(1))), 150L)
+  ## a model fitted without a fold's rows predicts them worse than one fitted with them would; here,
+  ## check the leak directly: the test rows' groups never appear in the other folds' test sets
+  testGroups <- lapply(out, function(f) unique(groups[match(f$valData$MAT, dat$MAT)]))
+  expect_length(Reduce(intersect, testGroups), 0L)
+  expect_equal(length(unique(unlist(testGroups))), 30L)
+})
+
+test_that("runXGBOOST(): groups must match the rows", {
+  skip_on_cran()
+  local_fixed_tuning()
+  expect_error(runXGBOOST(fake_psp(), nFolds = 3, colnamesResp = "logGrowth", eval_metric = "rmse",
+                          groups = 1:10), "one value per row")
+})
+
+test_that("runXGBOOST(): out-of-sample predictions are worse than in-sample ones on noisy data", {
+  skip_on_cran()
+  local_fixed_tuning()
+  withr::local_seed(3L)
+  ## pure noise: an in-sample fit would still score well; out of sample it should not
+  dat <- data.table::data.table(a = stats::runif(200), b = stats::runif(200), logGrowth = stats::rnorm(200))
+  out <- runXGBOOST(dat, nFolds = 4, colnamesResp = "logGrowth", eval_metric = "rmse",
+                    groups = rep(1:50, each = 4))
+  v <- data.table::rbindlist(lapply(out, `[[`, "valData"))
+  r2 <- 1 - sum((v$pred - v$obs)^2) / sum((v$obs - mean(v$obs))^2)
+  expect_lt(r2, 0.1)
+})

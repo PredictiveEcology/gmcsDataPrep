@@ -12,6 +12,9 @@ defineModule(sim, list(
   timeunit = "year",
   citation = list("citation.bib"),
   documentation = list("README.md", "gmcsDataPrep.Rmd"),
+  ## without a user-supplied studyAreaPSP, PSPs are chosen by the climate canClimateData makes, and
+  ## the study area's forest from Biomass_borealDataPrep's speciesLayers
+  loadOrder = list(after = c("canClimateData", "Biomass_borealDataPrep"), before = c("Biomass_core")),
   reqdPkgs = list("crayon", "data.table", "ggplot2", "lattice",
                   "parallelly", "purrr", "sf", "xgboost (>= 3.0.5.1)",
                   ## caret's xgboost 3.x support is on GitHub, not yet on CRAN: topepo/caret#1543
@@ -78,6 +81,20 @@ defineModule(sim, list(
     defineParameter("PSPdataTypes", "character", "all", NA, NA,
                     desc = paste("Which PSP datasets to source, defaulting to all. Other available options include",
                                  "'BC', 'AB', 'SK', 'NFI', 'ON', 'NB', and 'dummy'. 'dummy' is for unauthorized users.")),
+    defineParameter("climateMatchThreshold", "numeric", 1, 0, NA,
+                    desc = paste("Without `studyAreaPSP`: the maximum distance from a plot's climate normals (over",
+                                 "`climateNormal`) to the nearest study area climate, in study-area standard deviations",
+                                 "(variables standardised, Euclidean). The study area's climate comes from canClimateData's",
+                                 "normals (`historicalClimateRasters`), not from the plots inside it, so parts of the study",
+                                 "area without plots can still be represented. Note that climatically similar plots may",
+                                 "differ in soils or site; check `PSPclimateMatch` for where the selected plots are.")),
+    defineParameter("climateMatchMinPlots", "numeric", 1000, 0, NA,
+                    desc = paste("Without `studyAreaPSP`: the minimum number of plots to select. If fewer are within",
+                                 "`climateMatchThreshold` (e.g. a small or climatically narrow study area), the threshold",
+                                 "is raised until this many of the closest plots are selected, with a warning. Plots are",
+                                 "removed later by quality filters, so the fitted model will have fewer.")),
+    defineParameter("climateMatchSample", "numeric", 5000, 100, NA,
+                    desc = "Without `studyAreaPSP`: number of study area cells sampled to describe its climate."),
     defineParameter("PSPperiod", "numeric", c(1900, 2025), NA, NA,
                     desc = paste("The measurement years by which to subset sampling plot data, if any",
                                  "Must be a vector of at least length 2.")),
@@ -139,7 +156,16 @@ defineModule(sim, list(
                  sourceURL = "https://drive.google.com/file/d/1KFkX6bVCzwEA6V9MQEWqXxIEnON6YerN/view?usp=drive_link"),
     expectsInput(objectName = "studyAreaPSP", objectClass = "SpatVector",
                  desc = paste("Optional area used to subset PSP plots before building the statistical models.",
+                              "If not supplied, plots are chosen by climatic similarity to the study area (see",
+                              "`climateMatchThreshold`).",
                               "Any class of spatial object is acceptable."), sourceURL = NA),
+    expectsInput(objectName = "historicalClimateRasters", objectClass = "list",
+                 desc = paste("Without `studyAreaPSP`: canClimateData's historical rasters. The climate normals",
+                              "of the model's variables (`<var>_normal`, e.g. `MAT_normal`) describe the study area's",
+                              "climate."), sourceURL = NA),
+    expectsInput(objectName = "speciesLayers", objectClass = "SpatRaster",
+                 desc = paste("Without `studyAreaPSP`: optional; if present, only forested cells (any species",
+                              "cover > 0) describe the study area's climate."), sourceURL = NA),
     expectsInput("sppEquiv", "data.table",
                  desc = paste("table of species equivalencies - see `?LandR::sppEquivalencies_CA`",
                               "unique observations of <sppEquivCol> will be included as in the climate-sensitive model",
@@ -157,15 +183,18 @@ defineModule(sim, list(
     createsOutput(objectName = "mcsModel", objectClass = "list",
                   desc = "mortality model with covariates indicated by sim$climateVariablesForGMCS, biomass, and log(age)"),
     createsOutput(objectName = "gcsModel_r2", objectClass = "numeric",
-                  desc = "R-squared of the growth model's predictions for the held-out folds, pooled"),
+                  desc = "Out-of-sample R-squared of the growth model: each fold's model predicts plots it was not fitted to (grouped by plot), pooled"),
     createsOutput(objectName = "mcsModel_r2", objectClass = "numeric",
-                  desc = "R-squared of the mortality model's predictions for the held-out folds, pooled"),
+                  desc = "Out-of-sample R-squared of the mortality model (as for `gcsModel_r2`)"),
     createsOutput(objectName = "PSPmeasure_gmcs", objectClass = "data.table",
                   desc = "the input, with species names standardized by `sppEquivCol` and an `SpBiomassEq` column"),
     createsOutput(objectName = "PSPplot_gmcs", objectClass = "data.table",
                   desc = "the input, with a numeric plot id (`plotNumeric`)"),
     createsOutput(objectName = "PSPmodelData", objectClass = "data.table",
                   desc = "PSP growth mortality calculations"),
+    createsOutput(objectName = "PSPclimateMatch", objectClass = "data.table",
+                  desc = paste("Without `studyAreaPSP`: each plot's climate normals, its distance to the study",
+                               "area's climate (`climDist`) and whether it was used (`selected`). Also saved as a CSV.")),
     createsOutput(objectName = "gcsShapScores", objectClass = "data.table",
                   desc = paste("Mean absolute SHAP scores per variable averaged across cross-validation folds",
                                "for the climate-sensitive growth model (gcsModel) saved as a .csv")),
@@ -182,7 +211,6 @@ doEvent.gmcsDataPrep = function(sim, eventTime, eventType) {
   switch(
     eventType,
     init = {
-      # do stuff for this event
       sim <- Init(sim)
     },
     warning(paste("Undefined event type: '", current(sim)[1, "eventType", with = FALSE],
@@ -223,10 +251,34 @@ Init <- function(sim) {
     #trees in the data have a DBH which is below the breakpoint DBH, but have been retained in the data
     #as they may represent remeasurements of previously tagged trees, or dead trees for which bark shedding has reduced
     #the over-bark diameter Ontario = 2.5 cm (after 1991), Alberta = 7.3, SK = 7.1, BC = 4, and NFI = 9, NB, QC.
+    PSPgis <- sim$PSPgis_gmcs
+    studyAreaPSP <- sim$studyAreaPSP
+    ## without a user-supplied studyAreaPSP, plots are chosen by climate
+    if (is.null(studyAreaPSP)) {
+      if (is.null(sim$historicalClimateRasters))
+        stop("gmcsDataPrep: no `studyAreaPSP`, and no `historicalClimateRasters` (canClimateData) to choose ",
+             "PSPs by climate. Supply one of them.")
+      sim$PSPclimateMatch <- climateMatchPSP(
+        PSPclimData = sim$PSPclimData,
+        normals = sim$historicalClimateRasters,
+        vars = unique(unname(sim$climateVariablesForGMCS)),
+        climateNormal = P(sim)$climateNormal,
+        threshold = P(sim)$climateMatchThreshold,
+        mask = sim$speciesLayers,
+        nSample = P(sim)$climateMatchSample,
+        minPlots = P(sim)$climateMatchMinPlots)
+      sel <- sim$PSPclimateMatch[selected == TRUE, OrigPlotID1]
+      thr <- attr(sim$PSPclimateMatch, "threshold")
+      message(yellow(length(sel), "of", nrow(sim$PSPclimateMatch), "PSPs are within", round(thr, 2),
+                     "SD of the study area's climate (requested", P(sim)$climateMatchThreshold, ")"))
+      data.table::fwrite(sim$PSPclimateMatch, file.path(outputPath(sim), "PSPclimateMatch.csv"))
+      PSPgis <- PSPgis[PSPgis$OrigPlotID1 %in% sel, ]
+    }
+
     sim$PSPmodelData <- prepModelData(
       climateVariables = sim$climateVariablesForGMCS,
-      studyAreaPSP = sim$studyAreaPSP,
-      PSPgis = sim$PSPgis_gmcs,
+      studyAreaPSP = studyAreaPSP,
+      PSPgis = PSPgis,
       PSPmeasure = sim$PSPmeasure_gmcs,
       PSPplot = sim$PSPplot_gmcs,
       PSPclimData = sim$PSPclimData,
@@ -257,9 +309,17 @@ Init <- function(sim) {
 
     #need to remove non-useful columns due to use of categorical data
     #don't add mortality or it will be treated as a covariate
-    PSPmodelData <- PSPmodelData[, .SD,
-                                 .SDcols = c("logGrowth", "mortality", allClimVar,
-                                             "biomass", "logAge", "standBiomass", "spp")]
+    modelCols <- c("logGrowth", "mortality", allClimVar, "biomass", "logAge", "standBiomass", "spp")
+    ## model.matrix() drops incomplete rows; drop them first so the plot ids stay aligned
+    PSPmodelData <- PSPmodelData[stats::complete.cases(PSPmodelData[, ..modelCols])]
+    ## plots, for grouped cross-validation: a plot's rows (periods, species) stay in one fold
+    plotIDs <- PSPmodelData$OrigPlotID1
+    message(yellow("Fitting to", nrow(PSPmodelData), "observations from", length(unique(plotIDs)), "plots"))
+    if (length(unique(plotIDs)) < 100)
+      warning("gmcsDataPrep: only ", length(unique(plotIDs)), " plots remain for fitting; the models will be ",
+              "unreliable. Use a larger studyAreaPSP or a larger climateMatchThreshold/climateMatchMinPlots.",
+              call. = FALSE)
+    PSPmodelData <- PSPmodelData[, .SD, .SDcols = modelCols]
 
     # Add dummy variables for factor columns -- i.e., the random effects
     if (all(sapply(PSPmodelData, is.numeric)) %in% FALSE)
@@ -294,7 +354,8 @@ Init <- function(sim) {
                                  colnamesResp = "logGrowth",
                                  figDir = gDir,
                                  cachePath = cachePath(sim),
-                                 nthreads = nthreads) |>
+                                 nthreads = nthreads,
+                                 groups = plotIDs) |>
         Cache(userTags = c("gmcsDataPrep", "xgboostFit", "growthModel"), omitArgs = "nthreads")
       # compute mean R² across folds, save to simList
       ggGrowth <- lapply(sim$gcsModel, function(x){x$valData}) |> data.table::rbindlist()
@@ -322,7 +383,8 @@ Init <- function(sim) {
                                  colnamesResp = "mortality",
                                  figDir = mDir,
                                  cachePath = cachePath(sim),
-                                 nthreads = nthreads) |>
+                                 nthreads = nthreads,
+                                 groups = plotIDs) |>
         Cache(userTags = c("gmcsDataPrep", "xgboostFit", "mortalityModel"), omitArgs = "nthreads")
 
       # compute mean R² across folds, save to simList
