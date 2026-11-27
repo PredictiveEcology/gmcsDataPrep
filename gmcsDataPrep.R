@@ -95,6 +95,14 @@ defineModule(sim, list(
                                  "removed later by quality filters, so the fitted model will have fewer.")),
     defineParameter("climateMatchSample", "numeric", 5000, 100, NA,
                     desc = "Without `studyAreaPSP`: number of study area cells sampled to describe its climate."),
+    defineParameter("holdoutFraction", "numeric", 0, 0, 0.5,
+                    desc = paste("Fraction of the PSPs within `holdoutBuffer` of `studyArea` kept out of fitting and used",
+                                 "to score the models (`gmcsHoldoutScores`). 0 (default) holds nothing out. The plots",
+                                 "are chosen with a fixed seed, so runs that fit different plot sets (e.g. studyAreaPSP",
+                                 "vs. climate matching) are scored on the same plots. Meant for comparing setups; set",
+                                 "it back to 0 for the final fit, so the local plots are used.")),
+    defineParameter("holdoutBuffer", "numeric", 50000, 0, NA,
+                    desc = "Distance (m) around `studyArea` within which PSPs can be held out."),
     defineParameter("PSPperiod", "numeric", c(1900, 2025), NA, NA,
                     desc = paste("The measurement years by which to subset sampling plot data, if any",
                                  "Must be a vector of at least length 2.")),
@@ -154,6 +162,8 @@ defineModule(sim, list(
                  desc = paste("climate data for each PSP from ClimateNA. Temp is represented in degrees Celsius.",
                               "see https://climatena.ca/Help2 for details."),
                  sourceURL = "https://drive.google.com/file/d/1KFkX6bVCzwEA6V9MQEWqXxIEnON6YerN/view?usp=drive_link"),
+    expectsInput(objectName = "studyArea", objectClass = "SpatVector",
+                 desc = "With holdoutFraction > 0: the study area, around which PSPs are held out.", sourceURL = NA),
     expectsInput(objectName = "studyAreaPSP", objectClass = "SpatVector",
                  desc = paste("Optional area used to subset PSP plots before building the statistical models.",
                               "If not supplied, plots are chosen by climatic similarity to the study area (see",
@@ -192,6 +202,11 @@ defineModule(sim, list(
                   desc = "the input, with a numeric plot id (`plotNumeric`)"),
     createsOutput(objectName = "PSPmodelData", objectClass = "data.table",
                   desc = "PSP growth mortality calculations"),
+    createsOutput(objectName = "gmcsHoldoutScores", objectClass = "data.table",
+                  desc = paste("With holdoutFraction > 0: R², its 95% bootstrap interval (resampling plots), and RMSE of",
+                               "the growth and mortality models on the held-out plots, predicted as LandR.CS does (mean",
+                               "of the fold models). Also saved as gmcsHoldoutScores.csv, with the held-out plot ids in",
+                               "gmcsHoldoutPlots.csv.")),
     createsOutput(objectName = "PSPclimateMatch", objectClass = "data.table",
                   desc = paste("Without `studyAreaPSP`: each plot's climate normals, its distance to the study",
                                "area's climate (`climDist`) and whether it was used (`selected`). Also saved as a CSV.")),
@@ -312,6 +327,21 @@ Init <- function(sim) {
     modelCols <- c("logGrowth", "mortality", allClimVar, "biomass", "logAge", "standBiomass", "spp")
     ## model.matrix() drops incomplete rows; drop them first so the plot ids stay aligned
     PSPmodelData <- PSPmodelData[stats::complete.cases(PSPmodelData[, ..modelCols])]
+
+    ## hold out some plots near the study area, to score the fitted models on local plots they never saw
+    holdIDs <- character()
+    if (P(sim)$holdoutFraction > 0) {
+      if (is.null(sim$studyArea)) stop("gmcsDataPrep: holdoutFraction > 0 needs `studyArea`")
+      holdIDs <- holdoutPlots(sim$PSPgis_gmcs, sim$studyArea, buffer = P(sim)$holdoutBuffer,
+                              fraction = P(sim)$holdoutFraction)
+      ## only plots that are in this fit's data can be scored
+      holdIDs <- intersect(holdIDs, PSPmodelData$OrigPlotID1)
+      message(yellow("Holding out", length(holdIDs), "PSPs within", P(sim)$holdoutBuffer / 1000,
+                     "km of the study area"))
+      data.table::fwrite(data.table(OrigPlotID1 = holdIDs), file.path(outputPath(sim), "gmcsHoldoutPlots.csv"))
+    }
+    holdData <- PSPmodelData[OrigPlotID1 %in% holdIDs]
+    PSPmodelData <- PSPmodelData[!OrigPlotID1 %in% holdIDs]
     ## plots, for grouped cross-validation: a plot's rows (periods, species) stay in one fold
     plotIDs <- PSPmodelData$OrigPlotID1
     message(yellow("Fitting to", nrow(PSPmodelData), "observations from", length(unique(plotIDs)), "plots"))
@@ -394,6 +424,22 @@ Init <- function(sim) {
       message("r-squared for climate-sensitive mortality model is: ", sim$mcsModel_r2)
 
       rm(xgbTrainData_m)
+    }
+
+    ## score both models on the held-out plots (a model.matrix with the same species columns)
+    if (nrow(holdData)) {
+      holdPlots <- holdData$OrigPlotID1
+      holdMM <- holdData[, .SD, .SDcols = modelCols]
+      holdMM[, spp := factor(spp, levels = levels(factor(sim$PSPmodelData$spp)))]
+      holdMM <- as.data.table(model.matrix(~ . + 0, data = holdMM))
+      sim$gmcsHoldoutScores <- scoreHoldout(sim$gcsModel, sim$mcsModel, holdMM, holdPlots)
+      sim$gmcsHoldoutScores[, runName := if (is.na(P(sim)$.runName)) NA_character_ else P(sim)$.runName]
+      data.table::fwrite(sim$gmcsHoldoutScores, file.path(outputPath(sim), "gmcsHoldoutScores.csv"))
+      ## per row, so runs can be compared on the plots they share
+      data.table::fwrite(attr(sim$gmcsHoldoutScores, "predictions"),
+                         file.path(outputPath(sim), "gmcsHoldoutPredictions.csv"))
+      message(yellow("Holdout scores (", length(unique(holdPlots)), "plots):\n",
+                     paste(capture.output(print(sim$gmcsHoldoutScores)), collapse = "\n")))
     }
 
     if (is.na(P(sim)$.runName)) {
