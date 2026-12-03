@@ -159,9 +159,10 @@ defineModule(sim, list(
     expectsInput(objectName = "PSPgis_gmcs", objectClass = "sf", desc = "PSP plot data as sf object",
                  sourceURL = "https://drive.google.com/file/d/1LmOaEtCZ6EBeIlAm6ttfLqBqQnQu4Ca7/"),
     expectsInput(objectName = "PSPclimData", objectClass = "data.table",
-                 desc = paste("climate data for each PSP from ClimateNA. Temp is represented in degrees Celsius.",
+                 desc = paste("climate data for each PSP from ClimateNA (annual, 1901-2025), one row per plot",
+                              "(`OrigPlotID1`) and `Year`. Temp is represented in degrees Celsius.",
                               "see https://climatena.ca/Help2 for details."),
-                 sourceURL = "https://drive.google.com/file/d/1KFkX6bVCzwEA6V9MQEWqXxIEnON6YerN/view?usp=drive_link"),
+                 sourceURL = "https://drive.google.com/file/d/1LfIFnqhGTOn0tsuCvjY6yKV4etqhX-cD/view?usp=drive_link"),
     expectsInput(objectName = "studyArea", objectClass = "SpatVector",
                  desc = "With holdoutFraction > 0: the study area, around which PSPs are held out.", sourceURL = NA),
     expectsInput(objectName = "studyAreaPSP", objectClass = "SpatVector",
@@ -1003,15 +1004,10 @@ r2Fun <- function(x) {
 
   if (!suppliedElsewhere("PSPclimData", sim)) {
     sim$PSPclimData <- prepInputs(url = extractURL("PSPclimData"),
-                                  targetFile = "PSPforClimateNA_BC_AB_SK_ON_QC_NB_NFI.csv",
+                                  targetFile = "PSP_climate_climatena.csv",
                                   destinationPath = dPath,
                                   fun = "data.table::fread")
-    sim$PSPclimData <- sim$PSPclimData[MAT != -9999] #missing plots get -9999 as variable
-    #this must be done first as some data is "malformed" exiting ClimateNA
-    setnames(sim$PSPclimData, old = c("id1"), new = c("OrigPlotID1"))
-    if (!is.null(sim$PSPclimData$id2)) {
-      sim$PSPclimData[, id2 := NULL]
-    }
+    sim$PSPclimData <- .cleanPSPclimData(sim$PSPclimData)
   }
 
   if (!suppliedElsewhere("sppEquivLong", sim)) {
