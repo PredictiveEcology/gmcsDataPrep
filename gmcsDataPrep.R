@@ -26,7 +26,7 @@ defineModule(sim, list(
                   "ianmseddy/LandR.CS@development (>= 0.0.3.9000)",
                   "PredictiveEcology/reproducible (>= 2.1.0)",
                   "PredictiveEcology/pemisc@development (>= 0.0.4.9015)",
-                  "ianmseddy/PSPclean@development (>= 1.0.0.9006)",
+                  "ianmseddy/PSPclean@development (>= 1.0.0.9009)",
                   "PredictiveEcology/SHAPforxgboost (>= 0.1.3.9001)",
                   "SpaDES.core (>= 2.0.3)"),  ## figurePath()
   parameters = rbind(
