@@ -7,7 +7,7 @@ defineModule(sim, list(
     person(c("Alex", "M"), "Chubaty", email = "achubaty@for-cast.ca", role = "ctb")
   ),
   childModules = character(0),
-  version = list(gmcsDataPrep = "0.0.2.9004"),
+  version = list(gmcsDataPrep = "0.0.2.9005"),
   timeframe = as.POSIXlt(c(NA, NA)),
   timeunit = "year",
   citation = list("citation.bib"),
@@ -93,6 +93,13 @@ defineModule(sim, list(
                                  "`climateMatchThreshold` (e.g. a small or climatically narrow study area), the threshold",
                                  "is raised until this many of the closest plots are selected, with a warning. Plots are",
                                  "removed later by quality filters, so the fitted model will have fewer.")),
+    defineParameter("climateWindow", "integer", NA_integer_, 1L, 10L,
+                    desc = paste("Years of climate averaged (a trailing window) for the growth and mortality predictions",
+                                 "(`sim$climateWindow`, used by LandR.CS and gmcsClimateResponse). The models are fitted",
+                                 "to climate averaged over each remeasurement interval, so single-year climate is more",
+                                 "variable than anything they learned from. NA (default): the median remeasurement",
+                                 "interval of the fitting data, rounded, at most 10. 1: single-year climate. canClimateData",
+                                 "must provide the years before the first simulation year (global.R asks for 10).")),
     defineParameter("climateMatchSample", "numeric", 5000, 100, NA,
                     desc = "Without `studyAreaPSP`: number of study area cells sampled to describe its climate."),
     defineParameter("holdoutFraction", "numeric", 0, 0, 0.5,
@@ -193,6 +200,9 @@ defineModule(sim, list(
                   desc = "growth model with covariates indicated by sim$climateVariablesForGMCS, biomass, and log(age)"),
     createsOutput(objectName = "mcsModel", objectClass = "list",
                   desc = "mortality model with covariates indicated by sim$climateVariablesForGMCS, biomass, and log(age)"),
+    createsOutput(objectName = "climateWindow", objectClass = "integer",
+                  desc = paste("Years of climate averaged for the growth and mortality predictions: the `climateWindow`",
+                               "parameter, or the median remeasurement interval of the fitting data (at most 10).")),
     createsOutput(objectName = "gcsModel_r2", objectClass = "numeric",
                   desc = "Out-of-sample R-squared of the growth model: each fold's model predicts plots it was not fitted to (grouped by plot), pooled"),
     createsOutput(objectName = "mcsModel_r2", objectClass = "numeric",
@@ -237,6 +247,9 @@ doEvent.gmcsDataPrep = function(sim, eventTime, eventType) {
 
 ### template initialization
 Init <- function(sim) {
+  ## with supplied models there is no fitting data to take the window from: the parameter, else 1 (single years)
+  if (!is.null(sim$mcsModel) && !is.null(sim$gcsModel) && is.null(sim$climateWindow))
+    sim$climateWindow <- .climateWindow(P(sim)$climateWindow, NULL)
 
   if (is.null(sim$mcsModel) | is.null(sim$gcsModel)) {
     message("building climate-sensitive growth and mortality models")
@@ -346,6 +359,8 @@ Init <- function(sim) {
     ## plots, for grouped cross-validation: a plot's rows (periods, species) stay in one fold
     plotIDs <- PSPmodelData$OrigPlotID1
     message(yellow("Fitting to", nrow(PSPmodelData), "observations from", length(unique(plotIDs)), "plots"))
+    ## the climate window for predicting: the typical length of the intervals the models are fitted to
+    sim$climateWindow <- .climateWindow(P(sim)$climateWindow, PSPmodelData$periodLength) # periodLength is dropped next, with the other non-model columns
     if (length(unique(plotIDs)) < 100)
       warning("gmcsDataPrep: only ", length(unique(plotIDs)), " plots remain for fitting; the models will be ",
               "unreliable. Use a larger studyAreaPSP or a larger climateMatchThreshold/climateMatchMinPlots.",
