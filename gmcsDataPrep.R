@@ -26,7 +26,7 @@ defineModule(sim, list(
                   "ianmseddy/LandR.CS@development (>= 0.0.3.9000)",
                   "PredictiveEcology/reproducible (>= 2.1.0)",
                   "PredictiveEcology/pemisc@development (>= 0.0.4.9015)",
-                  "ianmseddy/PSPclean@development (>= 1.0.0.9009)",
+                  "ianmseddy/PSPclean@development (>= 1.0.0.9011)",
                   "PredictiveEcology/SHAPforxgboost (>= 0.1.3.9001)",
                   "SpaDES.core (>= 2.0.3)"),  ## figurePath()
   parameters = rbind(
@@ -169,7 +169,7 @@ defineModule(sim, list(
                  desc = paste("climate data for each PSP from ClimateNA (annual, 1901-2025), one row per plot",
                               "(`OrigPlotID1`) and `Year`. Temp is represented in degrees Celsius.",
                               "see https://climatena.ca/Help2 for details."),
-                 sourceURL = "https://drive.google.com/file/d/1LfIFnqhGTOn0tsuCvjY6yKV4etqhX-cD/view?usp=drive_link"),
+                 sourceURL = "https://drive.google.com/file/d/1XL7iZ_v21OGQMb94-pOqyrgpQpSYgXHQ/view?usp=drive_link"),
     expectsInput(objectName = "studyArea", objectClass = "SpatVector",
                  desc = "With holdoutFraction > 0: the study area, around which PSPs are held out.", sourceURL = NA),
     expectsInput(objectName = "studyAreaPSP", objectClass = "SpatVector",
