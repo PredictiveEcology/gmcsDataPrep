@@ -10,7 +10,9 @@
 #'    (i.e. the model using tuned parameters).
 #' @param colnamesResp Name of column in `dat` to use as response variable.
 #'    All other columns will be used as predictors
-#' @param objective the objective function to use in `xgboost`
+#' @param objective the objective function to use in `xgboost`, both when tuning (caret) and fitting.
+#'   `NULL`: xgboost's default (`reg:squarederror`).
+#' @param tweedie_variance_power with `objective = "reg:tweedie"`, the variance power (1-2).
 #' @param interaction_constraints passed to `xgboost::xgboost`.
 #'    By default no interaction constraints.
 #' @param eval_metric the metric by which to evaluate fit. 
@@ -45,7 +47,8 @@
 #' @importFrom reproducible Cache
 runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
                        eval_metric = c("auc", "rmse", "logloss"),
-                       objective = NULL, interaction_constraints = NULL, SHAPthresh = 0,
+                       objective = NULL, tweedie_variance_power = NULL,
+                       interaction_constraints = NULL, SHAPthresh = 0,
                        figDir = NULL, 
                        cachePath = NULL, nthreads = NULL, groups = NULL, earlyStopFraction = 0.1) {
 
@@ -120,6 +123,10 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
   dat <- dat[, ..colOrder]
   dig <- .robustDigest(dat)
   
+  ## objective-specific arguments, passed identically to caret (tuning) and xgboost (fold fits), so both
+  ## optimise the same loss; NULL entries are dropped
+  objArgs <- Filter(Negate(is.null), list(objective = objective, tweedie_variance_power = tweedie_variance_power))
+
   ## Tune parameters on full data with caret first ----
   params <- .tunexgboost(dig,
                          dat[, .SD, .SDcols = c(colnamesPred, colnamesResp)],
@@ -127,7 +134,8 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
                          figDir, 
                          cachePath = cachePath,
                          nthreads = nthreads,
-                         groups = groups) |>
+                         groups = groups,
+                         objArgs = objArgs) |>
     # nthreads does not change the result, so it should not invalidate the cache
     Cache(cachePath = cachePath, userTags = c("gmcsDataPrep", "xgboostFit", "tuneXGBoost"),
           omitArgs = "nthreads")
@@ -157,15 +165,14 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
 
         while (length(lowSHAPcols)) {
           ## TODO: test: go back to previous model if AUC decreases after removing features
-          modOut2 <- xgboost(x = datPreds[allDataIDs],
+          modOut2 <- do.call(xgboost, c(list(x = datPreds[allDataIDs]
                              , y = dat[[colnamesResp]][allDataIDs]
                              , interaction_constraints = interaction_constraints
-                             # , objective = "reg:tweedie" ## no improvements
                              , nthread = nthreads
                              ## rows of `x`, not of `dat`; xgboost excludes them from fitting
-                             , eval_set = match(esIDs, allDataIDs),
+                             , eval_set = match(esIDs, allDataIDs)
                              , monitor_training = TRUE
-                             , eval_metric = eval_metric,
+                             , eval_metric = eval_metric
                              , early_stopping_rounds = 100
                              , max_depth = params$max_depth   ## improved fit.
                              , nrounds = params$nrounds
@@ -173,7 +180,7 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
                              , min_split_loss = params$gamma
                              , min_child_weight = params$min_child_weight
                              , colsample_bytree = params$colsample_bytree
-          )
+          ), objArgs))
           
           if (is.null(modOut)) {
             modOut <- modOut2
@@ -258,7 +265,8 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
 #'
 #' @inheritParams runXGBOOST
 #' @importFrom reproducible Cache
-.tunexgboost <- function(dig, dat, colnamesResp, figDir, cachePath, nthreads = 1L, groups = NULL) {
+.tunexgboost <- function(dig, dat, colnamesResp, figDir, cachePath, nthreads = 1L, groups = NULL,
+                         objArgs = list()) {
   ## needs caret with xgboost 3.x support (topepo/caret#1543, which fixed #1412): on GitHub, not
   ## yet on CRAN
   savePlot <- FALSE
@@ -295,14 +303,16 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
   message(cyan("Tuning learning rate..."))
   st <- system.time(
     {
-      xgb_tuned <- caret::train(
+      ## objective (and e.g. tweedie_variance_power) go to xgboost through caret's `...`; caret's xgbTree
+      ## treats a character `objective` as an xgboost parameter, overriding its reg:squarederror default
+      xgb_tuned <- do.call(caret::train, c(list(
         dat[[colnamesResp]] ~ .,
         data = as.data.frame(dat[, ..colnamesPred]),
         trControl = xgb_trcontrol,
         tuneGrid = param_grid1,
         method = "xgbTree",
         nthread = nthreads
-      ) 
+      ), objArgs))
     }
   )
   

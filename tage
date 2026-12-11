@@ -1,0 +1,133 @@
+[1mdiff --git a/R/xgboost_caret_flow.R b/R/xgboost_caret_flow.R[m
+[1mindex ea025ee..3d6dcb7 100644[m
+[1m--- a/R/xgboost_caret_flow.R[m
+[1m+++ b/R/xgboost_caret_flow.R[m
+[36m@@ -10,7 +10,9 @@[m
+ #'    (i.e. the model using tuned parameters).[m
+ #' @param colnamesResp Name of column in `dat` to use as response variable.[m
+ #'    All other columns will be used as predictors[m
+[31m-#' @param objective the objective function to use in `xgboost`[m
+[32m+[m[32m#' @param objective the objective function to use in `xgboost`, both when tuning (caret) and fitting.[m
+[32m+[m[32m#'   `NULL`: xgboost's default (`reg:squarederror`).[m
+[32m+[m[32m#' @param tweedie_variance_power with `objective = "reg:tweedie"`, the variance power (1-2).[m
+ #' @param interaction_constraints passed to `xgboost::xgboost`.[m
+ #'    By default no interaction constraints.[m
+ #' @param eval_metric the metric by which to evaluate fit. [m
+[36m@@ -45,7 +47,8 @@[m
+ #' @importFrom reproducible Cache[m
+ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",[m
+                        eval_metric = c("auc", "rmse", "logloss"),[m
+[31m-                       objective = NULL, interaction_constraints = NULL, SHAPthresh = 0,[m
+[32m+[m[32m                       objective = NULL, tweedie_variance_power = NULL,[m
+[32m+[m[32m                       interaction_constraints = NULL, SHAPthresh = 0,[m
+                        figDir = NULL, [m
+                        cachePath = NULL, nthreads = NULL, groups = NULL, earlyStopFraction = 0.1) {[m
+ [m
+[36m@@ -120,6 +123,10 @@[m [mrunXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",[m
+   dat <- dat[, ..colOrder][m
+   dig <- .robustDigest(dat)[m
+   [m
+[32m+[m[32m  ## objective-specific arguments, passed identically to caret (tuning) and xgboost (fold fits), so both[m
+[32m+[m[32m  ## optimise the same loss; NULL entries are dropped[m
+[32m+[m[32m  objArgs <- Filter(Negate(is.null), list(objective = objective, tweedie_variance_power = tweedie_variance_power))[m
+[32m+[m
+   ## Tune parameters on full data with caret first ----[m
+   params <- .tunexgboost(dig,[m
+                          dat[, .SD, .SDcols = c(colnamesPred, colnamesResp)],[m
+[36m@@ -127,7 +134,8 @@[m [mrunXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",[m
+                          figDir, [m
+                          cachePath = cachePath,[m
+                          nthreads = nthreads,[m
+[31m-                         groups = groups) |>[m
+[32m+[m[32m                         groups = groups,[m
+[32m+[m[32m                         objArgs = objArgs) |>[m
+     # nthreads does not change the result, so it should not invalidate the cache[m
+     Cache(cachePath = cachePath, userTags = c("gmcsDataPrep", "xgboostFit", "tuneXGBoost"),[m
+           omitArgs = "nthreads")[m
+[36m@@ -157,15 +165,14 @@[m [mrunXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",[m
+ [m
+         while (length(lowSHAPcols)) {[m
+           ## TODO: test: go back to previous model if AUC decreases after removing features[m
+[31m-          modOut2 <- xgboost(x = datPreds[allDataIDs],[m
+[32m+[m[32m          modOut2 <- do.call(xgboost, c(list(x = datPreds[allDataIDs][m
+                              , y = dat[[colnamesResp]][allDataIDs][m
+                              , interaction_constraints = interaction_constraints[m
+[31m-                             # , objective = "reg:tweedie" ## no improvements[m
+                              , nthread = nthreads[m
+                              ## rows of `x`, not of `dat`; xgboost excludes them from fitting[m
+[31m-                             , eval_set = match(esIDs, allDataIDs),[m
+[32m+[m[32m                             , eval_set = match(esIDs, allDataIDs)[m
+                              , monitor_training = TRUE[m
+[31m-                             , eval_metric = eval_metric,[m
+[32m+[m[32m                             , eval_metric = eval_metric[m
+                              , early_stopping_rounds = 100[m
+                              , max_depth = params$max_depth   ## improved fit.[m
+                              , nrounds = params$nrounds[m
+[36m@@ -173,7 +180,7 @@[m [mrunXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",[m
+                              , min_split_loss = params$gamma[m
+                              , min_child_weight = params$min_child_weight[m
+                              , colsample_bytree = params$colsample_bytree[m
+[31m-          )[m
+[32m+[m[32m          ), objArgs))[m
+           [m
+           if (is.null(modOut)) {[m
+             modOut <- modOut2[m
+[36m@@ -258,7 +265,8 @@[m [mrunXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",[m
+ #'[m
+ #' @inheritParams runXGBOOST[m
+ #' @importFrom reproducible Cache[m
+[31m-.tunexgboost <- function(dig, dat, colnamesResp, figDir, cachePath, nthreads = 1L, groups = NULL) {[m
+[32m+[m[32m.tunexgboost <- function(dig, dat, colnamesResp, figDir, cachePath, nthreads = 1L, groups = NULL,[m
+[32m+[m[32m                         objArgs = list()) {[m
+   ## needs caret with xgboost 3.x support (topepo/caret#1543, which fixed #1412): on GitHub, not[m
+   ## yet on CRAN[m
+   savePlot <- FALSE[m
+[36m@@ -295,14 +303,16 @@[m [mrunXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",[m
+   message(cyan("Tuning learning rate..."))[m
+   st <- system.time([m
+     {[m
+[31m-      xgb_tuned <- caret::train([m
+[32m+[m[32m      ## objective (and e.g. tweedie_variance_power) go to xgboost through caret's `...`; caret's xgbTree[m
+[32m+[m[32m      ## treats a character `objective` as an xgboost parameter, overriding its reg:squarederror default[m
+[32m+[m[32m      xgb_tuned <- do.call(caret::train, c(list([m
+         dat[[colnamesResp]] ~ .,[m
+         data = as.data.frame(dat[, ..colnamesPred]),[m
+         trControl = xgb_trcontrol,[m
+         tuneGrid = param_grid1,[m
+         method = "xgbTree",[m
+         nthread = nthreads[m
+[31m-      ) [m
+[32m+[m[32m      ), objArgs))[m
+     }[m
+   )[m
+   [m
+[1mdiff --git a/gmcsDataPrep.R b/gmcsDataPrep.R[m
+[1mindex b4c61cb..d261c0a 100644[m
+[1m--- a/gmcsDataPrep.R[m
+[1m+++ b/gmcsDataPrep.R[m
+[36m@@ -78,6 +78,14 @@[m [mdefineModule(sim, list([m
+                     desc = paste("The minimum size (in hectares) of growth plot. All metrics are adjusted for area.",[m
+                                  "The canonical methodology did not force a minimum size but the minimum size was 0.04 ha.")),[m
+     defineParameter("mortalityKFolds", "numeric", 5, 2, Inf, desc = paste("number of K-folds applied to xgBoost climate-sensetive mortality model")),[m
+[32m+[m[32m    defineParameter("mortalityObjective", "character", "reg:squarederror", NA, NA,[m
+[32m+[m[32m                    desc = paste("xgboost objective for the mortality model, used both when tuning (caret) and fitting.",[m
+[32m+[m[32m                                 "'reg:tweedie' suits zero-inflated, positive, skewed mortality (about half the",[m
+[32m+[m[32m                                 "observations are 0); its predictions are on the response scale, so LandR.CS needs no",[m
+[32m+[m[32m                                 "change. Default 'reg:squarederror' reproduces earlier results.")),[m
+[32m+[m[32m    defineParameter("tweedieVariancePower", "numeric", 1.5, 1, 2,[m
+[32m+[m[32m                    desc = paste("Tweedie variance power (1 < p < 2) when `mortalityObjective = 'reg:tweedie'`;",[m
+[32m+[m[32m                                 "closer to 1 is Poisson-like, closer to 2 gamma-like.")),[m
+     defineParameter("PSPdataTypes", "character", "all", NA, NA,[m
+                     desc = paste("Which PSP datasets to source, defaulting to all. Other available options include",[m
+                                  "'BC', 'AB', 'SK', 'NFI', 'ON', 'NB', and 'dummy'. 'dummy' is for unauthorized users.")),[m
+[36m@@ -424,7 +432,9 @@[m [mInit <- function(sim) {[m
+       sim$mcsModel <- runXGBOOST(dat = xgbTrainData_m,[m
+                                  dig = NULL,[m
+                                  nFolds = P(sim)$mortalityKFolds,[m
+[31m-                                 objective = "reg::tweedie",[m
+[32m+[m[32m                                 objective = P(sim)$mortalityObjective,[m
+[32m+[m[32m                                 tweedie_variance_power = if (P(sim)$mortalityObjective == "reg:tweedie")[m
+[32m+[m[32m                                   P(sim)$tweedieVariancePower else NULL,[m
+                                  eval_metric = c("rmse"),[m
+                                  colnamesResp = "mortality",[m
+                                  figDir = mDir,[m
