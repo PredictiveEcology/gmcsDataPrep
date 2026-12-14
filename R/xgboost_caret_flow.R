@@ -136,9 +136,9 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
                          nthreads = nthreads,
                          groups = groups,
                          objArgs = objArgs) |>
-    # nthreads does not change the result, so it should not invalidate the cache
+    # nthreads and figDir (differs by run name) do not change the result, so they should not invalidate the cache
     Cache(cachePath = cachePath, userTags = c("gmcsDataPrep", "xgboostFit", "tuneXGBoost"),
-          omitArgs = "nthreads")
+          omitArgs = c("nthreads", "figDir"))
 
   ## subset predictor data
   datPreds <- dat[, ..colnamesPred]

@@ -410,7 +410,9 @@ Init <- function(sim) {
                                  cachePath = cachePath(sim),
                                  nthreads = nthreads,
                                  groups = plotIDs) |>
-        Cache(userTags = c("gmcsDataPrep", "xgboostFit", "growthModel"), omitArgs = "nthreads")
+        Cache(userTags = c("gmcsDataPrep", "xgboostFit", "growthModel"),
+              ## the figure folder and cache path differ by run name but do not change the model
+              omitArgs = c("nthreads", "figDir", "cachePath"))
       # compute mean R² across folds, save to simList
       ggGrowth <- lapply(sim$gcsModel, function(x){x$valData}) |> data.table::rbindlist()
       ggGrowth[, obs := exp(obs)]
@@ -441,7 +443,8 @@ Init <- function(sim) {
                                  cachePath = cachePath(sim),
                                  nthreads = nthreads,
                                  groups = plotIDs) |>
-        Cache(userTags = c("gmcsDataPrep", "xgboostFit", "mortalityModel"), omitArgs = "nthreads")
+        Cache(userTags = c("gmcsDataPrep", "xgboostFit", "mortalityModel"),
+              omitArgs = c("nthreads", "figDir", "cachePath"))
 
       # compute mean R² across folds, save to simList
       ggMortality <- lapply(sim$mcsModel, function(x){x$valData}) |> data.table::rbindlist()
@@ -661,11 +664,11 @@ prepModelData <- function(climateVariables, climateNormal, studyAreaPSP, PSPgis,
   ## `length(PSPclimData)/length(PSP_sa)` should always yield a whole number.
   ## Filter data by study period
   message(yellow("Filtering by study period..."))
-  PSPmeasure <- PSPmeasure[MeasureYear > min(PSPperiod) &
-                             MeasureYear < max(PSPperiod),]
-  PSPplot <- PSPplot[MeasureYear > min(PSPperiod) &
-                       MeasureYear < max(PSPperiod),]
-  PSPclimData[Year > min(PSPperiod) & Year < max(PSPperiod),]
+  ## inclusive of both years: PSPperiod = c(1950, 2025) keeps measurements from 1950 to 2025
+  PSPmeasure <- PSPmeasure[MeasureYear >= min(PSPperiod) &
+                             MeasureYear <= max(PSPperiod),]
+  PSPplot <- PSPplot[MeasureYear >= min(PSPperiod) &
+                       MeasureYear <= max(PSPperiod),]
   message(yellow(paste0("There are "), length(unique(PSPplot$OrigPlotID1)), " PSPs in the study period"))
   ## Join data (should be small enough by now)
   PSPplot <- PSPplot[MeasureID %in% PSPmeasure$MeasureID,] #drop any measurements that have been remoevd
