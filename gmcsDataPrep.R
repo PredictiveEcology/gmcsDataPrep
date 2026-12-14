@@ -89,6 +89,9 @@ defineModule(sim, list(
     defineParameter("PSPdataTypes", "character", "all", NA, NA,
                     desc = paste("Which PSP datasets to source, defaulting to all. Other available options include",
                                  "'BC', 'AB', 'SK', 'NFI', 'ON', 'NB', and 'dummy'. 'dummy' is for unauthorized users.")),
+    defineParameter("climateMatch", "logical", TRUE, NA, NA,
+                    desc = paste("Without `studyAreaPSP`: TRUE (default) chooses PSPs by climatic similarity to the",
+                                 "study area (`climateMatchThreshold`); FALSE uses every PSP (one global model).")),
     defineParameter("climateMatchThreshold", "numeric", 1, 0, NA,
                     desc = paste("Without `studyAreaPSP`: the maximum distance from a plot's climate normals (over",
                                  "`climateNormal`) to the nearest study area climate, in study-area standard deviations",
@@ -290,8 +293,10 @@ Init <- function(sim) {
     #the over-bark diameter Ontario = 2.5 cm (after 1991), Alberta = 7.3, SK = 7.1, BC = 4, and NFI = 9, NB, QC.
     PSPgis <- sim$PSPgis_gmcs
     studyAreaPSP <- sim$studyAreaPSP
-    ## without a user-supplied studyAreaPSP, plots are chosen by climate
-    if (is.null(studyAreaPSP)) {
+    ## without a user-supplied studyAreaPSP, plots are chosen by climate, unless climateMatch = FALSE (all plots)
+    if (is.null(studyAreaPSP) && !isTRUE(P(sim)$climateMatch))
+      message(yellow("No studyAreaPSP and climateMatch = FALSE: using every PSP"))
+    if (is.null(studyAreaPSP) && isTRUE(P(sim)$climateMatch)) {
       if (is.null(sim$historicalClimateRasters))
         stop("gmcsDataPrep: no `studyAreaPSP`, and no `historicalClimateRasters` (canClimateData) to choose ",
              "PSPs by climate. Supply one of them.")
