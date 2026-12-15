@@ -74,6 +74,11 @@ defineModule(sim, list(
     defineParameter("minSampleForSpecies", "numeric", 1000, 0, NA,
                     desc = paste("the minimum number of observations of tree species within stands below which",
                                  "they are combined as a single category of 'other spp' in the climate-sensitive models")),
+    defineParameter("minSpeciesShare", "numeric", 0, 0, 1,
+                    desc = paste("Minimum share of stand biomass (0-1) for a species' row (species x plot x interval) to",
+                                 "be fitted: e.g. 0.05 drops a species that is under 5% of its stand's biomass at the start",
+                                 "of the interval, whose growth and mortality per m2 rest on a tree or two. 0 (default):",
+                                 "no filter. Applied after `minSampleForSpecies`.")),
     defineParameter("minSize", "numeric", 0.02, 0, NA,
                     desc = paste("The minimum size (in hectares) of growth plot. All metrics are adjusted for area.",
                                  "The canonical methodology did not force a minimum size but the minimum size was 0.04 ha.")),
@@ -343,6 +348,14 @@ Init <- function(sim) {
     #take only species of interest (ie in sim$sppEquiv)
     PSPmodelData[, N := .N, .(spp)]
     PSPmodelData <- PSPmodelData[N > P(sim)$minSampleForSpecies,]
+    ## species that are only a small share of their stand's biomass: growth and mortality per m2 from a tree or two
+    if (P(sim)$minSpeciesShare > 0) {
+      share <- PSPmodelData$biomass / PSPmodelData$standBiomass
+      drop <- !is.na(share) & share < P(sim)$minSpeciesShare
+      message(yellow("Removing", sum(drop), "of", nrow(PSPmodelData), "species x interval rows under",
+                     100 * P(sim)$minSpeciesShare, "% of stand biomass"))
+      PSPmodelData <- PSPmodelData[!drop]
+    }
     #TODO: set aside some for validation - unclear if necessary
 
     #Prepare Data for XGBoost
