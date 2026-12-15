@@ -137,3 +137,26 @@ test_that("runXGBOOST(): out-of-sample predictions are worse than in-sample ones
   r2 <- 1 - sum((v$pred - v$obs)^2) / sum((v$obs - mean(v$obs))^2)
   expect_lt(r2, 0.1)
 })
+
+test_that("Tweedie deviance: zero for perfect predictions, larger for worse ones, defined at y = 0", {
+  y <- c(0, 0, 1, 5, 20)
+  expect_lt(.tweedieDeviance(y, pmax(y, 1e-9)), 0.01)   # ~0; zeros are floored at 1e-6
+  expect_gt(.tweedieDeviance(y, y * 2 + 1), .tweedieDeviance(y, y + 0.1))
+  expect_true(is.finite(.tweedieDeviance(c(0, 0), c(0, -1))))   # floors non-positive predictions
+})
+
+test_that("Tweedie fits: objective and early stopping on Tweedie deviance, rounds ceiling above the tuned value", {
+  local_fixed_tuning()
+  d <- fake_psp(200)
+  d[, mortality := pmax(0, exp(1 + 0.2 * MAT) * stats::rbinom(.N, 1, 0.5))][, logGrowth := NULL]
+  out <- runXGBOOST(d, nFolds = 3, colnamesResp = "mortality", eval_metric = "rmse",
+                    objective = "reg:tweedie", tweedie_variance_power = 1.5, maxRounds = 60)
+  cfg <- xgboost::xgb.config(out[[1]]$mod)
+  cfg <- if (is.character(cfg)) jsonlite::fromJSON(cfg) else cfg
+  expect_equal(cfg$learner$objective$name, "reg:tweedie")
+  log <- attr(out[[1]]$mod, "evaluation_log")
+  expect_true(any(grepl("tweedie.nloglik", names(log))))
+  ## the stub tunes 20 rounds; the ceiling is max(20, maxRounds), so fits may run past 20
+  expect_gt(max(vapply(out, function(f) xgboost::xgb.get.num.boosted.rounds(f$mod), numeric(1))), 20)
+  expect_true(all(out[[1]]$valData$pred >= 0))
+})

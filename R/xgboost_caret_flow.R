@@ -31,6 +31,10 @@
 #' @param earlyStopFraction fraction of each fold's training data (whole groups, if `groups` is
 #'    given) set aside to decide when to stop boosting. The test fold is not used for this, so its
 #'    predictions are out of sample.
+#' @param maxRounds ceiling on boosting rounds per fold model: `max(tuned nrounds, maxRounds)`. Early stopping
+#'    (100 rounds without improvement on the early-stopping plots) decides where each fit stops; the ceiling
+#'    only needs to be high enough not to cut fits short. For `objective = "reg:tweedie"`, early stopping
+#'    monitors the Tweedie negative log-likelihood, otherwise the last of `eval_metric`.
 #'
 #' @details Each fold's model is fitted on the other folds only and predicts its own fold, so the
 #'    pooled `valData` are out-of-sample predictions. Hyperparameters are tuned once, by `caret`, with
@@ -50,7 +54,8 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
                        objective = NULL, tweedie_variance_power = NULL,
                        interaction_constraints = NULL, SHAPthresh = 0,
                        figDir = NULL, 
-                       cachePath = NULL, nthreads = NULL, groups = NULL, earlyStopFraction = 0.1) {
+                       cachePath = NULL, nthreads = NULL, groups = NULL, earlyStopFraction = 0.1,
+                       maxRounds = 1000L) {
 
   nthreads <- .resolveThreads(nthreads)
 
@@ -126,6 +131,12 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
   ## objective-specific arguments, passed identically to caret (tuning) and xgboost (fold fits), so both
   ## optimise the same loss; NULL entries are dropped
   objArgs <- Filter(Negate(is.null), list(objective = objective, tweedie_variance_power = tweedie_variance_power))
+  ## early stopping monitors the loss being optimised: Tweedie's negative log-likelihood for reg:tweedie (listed
+  ## last, so xgboost stops on it), otherwise `eval_metric` as given
+  if (identical(objective, "reg:tweedie")) {
+    p <- if (is.null(tweedie_variance_power)) 1.5 else tweedie_variance_power
+    eval_metric <- c(setdiff(eval_metric, "rmse"), "rmse", paste0("tweedie-nloglik@", p))
+  }
 
   ## Tune parameters on full data with caret first ----
   params <- .tunexgboost(dig,
@@ -175,7 +186,9 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
                              , eval_metric = eval_metric
                              , early_stopping_rounds = 100
                              , max_depth = params$max_depth   ## improved fit.
-                             , nrounds = params$nrounds
+                             ## a ceiling well above the tuned rounds: early stopping (on the fold's own held-out
+                             ## plots) decides when to stop, not the tuning grid
+                             , nrounds = max(as.integer(params$nrounds), maxRounds)
                              , learning_rate = params$eta
                              , min_split_loss = params$gamma
                              , min_child_weight = params$min_child_weight
@@ -276,6 +289,27 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
   }
   
   colnamesPred <- setdiff(colnames(dat), colnamesResp)
+
+  ## all three steps fit with the same objective as the fold models (`objArgs`), and choose settings by the
+  ## matching loss: Tweedie deviance for reg:tweedie, RMSE otherwise
+  tweedieP <- if (identical(objArgs$objective, "reg:tweedie")) {
+    if (is.null(objArgs$tweedie_variance_power)) 1.5 else objArgs$tweedie_variance_power
+  } else NULL
+  tuneMetric <- if (is.null(tweedieP)) "RMSE" else "TweedieDeviance"
+  summaryFun <- if (is.null(tweedieP)) caret::defaultSummary else function(data, lev = NULL, model = NULL) {
+    c(TweedieDeviance = .tweedieDeviance(data$obs, data$pred, tweedieP),
+      caret::defaultSummary(data, lev, model))
+  }
+  train <- function(grid) do.call(caret::train, c(list(
+    x = as.data.frame(dat[, ..colnamesPred]),
+    y = dat[[colnamesResp]],
+    trControl = xgb_trcontrol,
+    tuneGrid = grid,
+    method = "xgbTree",
+    metric = tuneMetric,
+    maximize = FALSE,
+    nthread = nthreads
+  ), objArgs))
   
   ## Step 1. tune learning rate.
   ## eta = learning rate.
@@ -298,23 +332,11 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
     returnResamp = "final",
     ## threads are set via `nthread` (passed to xgboost); a foreach backend on top would nest parallelism
     allowParallel = FALSE,
-    savePredictions = "final"
+    savePredictions = "final",
+    summaryFunction = summaryFun
   )
-  message(cyan("Tuning learning rate..."))
-  st <- system.time(
-    {
-      ## objective (and e.g. tweedie_variance_power) go to xgboost through caret's `...`; caret's xgbTree
-      ## treats a character `objective` as an xgboost parameter, overriding its reg:squarederror default
-      xgb_tuned <- do.call(caret::train, c(list(
-        dat[[colnamesResp]] ~ .,
-        data = as.data.frame(dat[, ..colnamesPred]),
-        trControl = xgb_trcontrol,
-        tuneGrid = param_grid1,
-        method = "xgbTree",
-        nthread = nthreads
-      ), objArgs))
-    }
-  )
+  message(cyan("Tuning learning rate (", tuneMetric, ")..."))
+  st <- system.time(xgb_tuned <- train(param_grid1))
   
   paramsF <- xgb_tuned$bestTune
   message(cyan("Finished in", st[["elapsed"]], "sec."))
@@ -340,18 +362,7 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
   ## tune other parameters
   for (i in 1:3) gc(reset = TRUE)
   message(cyan("Tuning remaining XGBoost parameters..."))
-
-  st <- system.time(
-    {
-      xgb_tuned <- caret::train(x = as.data.frame(dat[, ..colnamesPred]),
-                         y = dat[[colnamesResp]],
-                         trControl = xgb_trcontrol,
-                         tuneGrid = param_grid2,
-                         method = "xgbTree",
-                         nthread = nthreads
-      )
-    }
-  )
+  st <- system.time(xgb_tuned <- train(param_grid2))
   
   paramsF <- xgb_tuned$bestTune
   message(cyan("Finished in", st[["elapsed"]], "sec."))   ## about 4hrs
@@ -365,8 +376,8 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
     dev.off()
   }
   
-  ## Step 3. vary only no. rounds
-  param_grid3 <- expand.grid(nrounds = c(100, 200, 500, 1000, 1500, 2000),
+  ## Step 3. vary only no. rounds (finer at the low end, where Tweedie had stopped at the smallest option)
+  param_grid3 <- expand.grid(nrounds = c(100, 150, 200, 300, 500, 1000, 1500, 2000),
                              max_depth = paramsF$max_depth,
                              eta = paramsF$eta,
                              gamma = paramsF$gamma,
@@ -377,17 +388,7 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
   ## tune other parameters
   for (i in 1:3) gc(reset = TRUE)
   message(cyan("Tuning no. rounds (trees)..."))
-  st <- system.time(
-    {
-      xgb_tuned <- caret::train(x = as.data.frame(dat[, ..colnamesPred]),
-                         y = dat[[colnamesResp]],
-                         trControl = xgb_trcontrol,
-                         tuneGrid = param_grid3,
-                         method = "xgbTree",
-                         nthread = nthreads
-      )
-    }
-  )
+  st <- system.time(xgb_tuned <- train(param_grid3))
   
   paramsF <- xgb_tuned$bestTune
   message(cyan("Finished in", st[["elapsed"]], "sec."))
@@ -405,6 +406,23 @@ runXGBOOST <- function(dat, dig = NULL, nFolds = 5, colnamesResp = "SEV_PROP",
   
   for (i in 1:3) gc(reset = TRUE)
   return(paramsF)
+}
+
+#' Mean Tweedie deviance
+#'
+#' The loss a Tweedie model minimises; used to tune Tweedie models (caret) and to compare models on
+#' zero-inflated, right-skewed responses such as mortality. Predictions are floored at a small positive value,
+#' as the deviance is undefined at 0.
+#'
+#' @param y observations (>= 0).
+#' @param mu predictions.
+#' @param p variance power (1 < p < 2).
+#' @param floor smallest prediction used.
+#' @return numeric, the mean unit deviance.
+#' @keywords internal
+.tweedieDeviance <- function(y, mu, p = 1.5, floor = 1e-6) {
+  mu <- pmax(mu, floor)
+  mean(2 * (ifelse(y > 0, y^(2 - p) / ((1 - p) * (2 - p)), 0) - y * mu^(1 - p) / (1 - p) + mu^(2 - p) / (2 - p)))
 }
 
 #' Cores available for `xgboost`'s threads

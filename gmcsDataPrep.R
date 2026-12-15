@@ -418,7 +418,7 @@ Init <- function(sim) {
         Cache(userTags = c("gmcsDataPrep", "xgboostFit", "growthModel"),
               ## the figure folder and cache path differ by run name but do not change the model
               omitArgs = c("nthreads", "figDir", "cachePath"))
-      # compute mean R² across folds, save to simList
+      # out-of-sample R²: each fold model predicts its held-out plots; all folds pooled into one R²
       ggGrowth <- lapply(sim$gcsModel, function(x){x$valData}) |> data.table::rbindlist()
       ggGrowth[, obs := exp(obs)]
       ggGrowth[, pred := exp(pred)]
@@ -451,7 +451,7 @@ Init <- function(sim) {
         Cache(userTags = c("gmcsDataPrep", "xgboostFit", "mortalityModel"),
               omitArgs = c("nthreads", "figDir", "cachePath"))
 
-      # compute mean R² across folds, save to simList
+      # out-of-sample R²: each fold model predicts its held-out plots; all folds pooled into one R²
       ggMortality <- lapply(sim$mcsModel, function(x){x$valData}) |> data.table::rbindlist()
       sim$mcsModel_r2 <- r2Fun(ggMortality)
 
