@@ -26,7 +26,9 @@ defineModule(sim, list(
                   "ianmseddy/LandR.CS@development (>= 0.0.3.9000)",
                   "PredictiveEcology/reproducible (>= 2.1.0)",
                   "PredictiveEcology/pemisc@development (>= 0.0.4.9015)",
-                  "ianmseddy/PSPclean@development (>= 1.0.0.9011)",
+                  ## 1.0.0.9013: getPSP(trackMPB) adds `baMPB`, the MPB-killed basal area at the measurement of death
+                  ## (no tree exclusion); `forGMCS` is gone
+                  "ianmseddy/PSPclean@trackMPB (>= 1.0.0.9013)",
                   "PredictiveEcology/SHAPforxgboost (>= 0.1.3.9001)",
                   "SpaDES.core (>= 2.0.3)"),  ## figurePath()
   parameters = rbind(
@@ -91,6 +93,13 @@ defineModule(sim, list(
     defineParameter("tweedieVariancePower", "numeric", 1.5, 1, 2,
                     desc = paste("Tweedie variance power (1 < p < 2) when `mortalityObjective = 'reg:tweedie'`;",
                                  "closer to 1 is Poisson-like, closer to 2 gamma-like.")),
+    defineParameter("trackMPB", "logical", TRUE, NA, NA,
+                    desc = paste("If TRUE, PSPclean records the basal area of trees killed by mountain pine beetle",
+                                 "(BC `IBM`, AB cause 3) in the measurement in which they are first recorded dead,",
+                                 "and the models get the covariate `baMPB`: that basal area divided by the interval",
+                                 "length (m2/ha/yr). Trees are kept. Sources that do not record MPB (and plots not",
+                                 "tracked) get 0. Predictions assume no beetles (`baMPB` = 0). If FALSE, no covariate",
+                                 "and no insect handling.")),
     defineParameter("PSPdataTypes", "character", "all", NA, NA,
                     desc = paste("Which PSP datasets to source, defaulting to all. Other available options include",
                                  "'BC', 'AB', 'SK', 'NFI', 'ON', 'NB', and 'dummy'. 'dummy' is for unauthorized users.")),
@@ -366,6 +375,18 @@ Init <- function(sim) {
     #need to remove non-useful columns due to use of categorical data
     #don't add mortality or it will be treated as a covariate
     modelCols <- c("logGrowth", "mortality", allClimVar, "biomass", "logAge", "standBiomass", "spp")
+    if (isTRUE(P(sim)$trackMPB)) {
+      if (!"baMPB" %in% names(PSPmodelData))
+        stop("gmcsDataPrep: trackMPB = TRUE but the PSP data have no `baMPB`; is PSPclean >= 1.0.0.9013 ",
+             "installed, and getPSP() not served from an older cache?")
+      ## sources that don't record MPB (NA): no beetle-killed basal area known, so 0, as at prediction
+      nNA <- sum(is.na(PSPmodelData$baMPB))
+      if (nNA) message(yellow("baMPB: ", nNA, " of ", nrow(PSPmodelData), " rows from sources without MPB records set to 0"))
+      PSPmodelData[is.na(baMPB), baMPB := 0]
+      message(yellow("baMPB > 0 in ", sum(PSPmodelData$baMPB > 0), " of ", nrow(PSPmodelData), " rows (",
+                     uniqueN(PSPmodelData[baMPB > 0]$OrigPlotID1), " plots)"))
+      modelCols <- c(modelCols, "baMPB")
+    }
     ## model.matrix() drops incomplete rows; drop them first so the plot ids stay aligned
     PSPmodelData <- PSPmodelData[stats::complete.cases(PSPmodelData[, ..modelCols])]
 
@@ -1004,6 +1025,9 @@ pspIntervals <- function(i, M, P, Clim, ClimVar, dbh) {
   changes$logAge <- log(changes$standAge)
   changes$plotSize <- P$PlotSize[1]
   changes$periodLength <- censusLength
+  ## MPB-killed basal area (m2/ha), recorded by PSPclean in the measurement where the trees are first seen dead,
+  ## i.e. the end of this interval; per year of the interval (m2/ha/yr). NA if not tracked
+  if ("baMPB" %in% names(P)) changes$baMPB <- P$baMPB[i + 1] / censusLength
 
   changes <- meanClim[changes, on = "OrigPlotID1"]
   setcolorder(changes, c("OrigPlotID1", "period", "Species", "growth", "mortality", "netBiomassChng",
@@ -1050,7 +1074,7 @@ r2Fun <- function(x) {
     PSPdata <- Cache(getPSP,
                      PSPdataTypes = P(sim)$PSPdataTypes,
                      destinationPath = dPath,
-                     forGMCS = TRUE,
+                     trackMPB = P(sim)$trackMPB,
                      userTags = c(cacheTags, P(sim)$PSPdataTypes, "getPSP"))
 
     sim$PSPmeasure_gmcs <- PSPdata$PSPmeasure
