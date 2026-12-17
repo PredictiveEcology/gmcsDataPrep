@@ -340,7 +340,8 @@ Init <- function(sim) {
       max_DBH_year = P(sim)$maxDBHperYear,
       maxInterval = P(sim)$maxIntervalPeriod,
       QCaction = P(sim)$QCaction) |>
-      Cache(userTags = c("gmcsDataPrep", "prepModelData"))
+      ## .cacheExtra: biomass in g/m2 (Dec 2026), so results cached before the fix are not reused
+      Cache(userTags = c("gmcsDataPrep", "prepModelData"), .cacheExtra = "biomass_gm2")
 
     PSPmodelData <- sim$PSPmodelData
 
@@ -814,6 +815,15 @@ prepModelData <- function(climateVariables, climateNormal, studyAreaPSP, PSPgis,
   PSPmodelData <- PSPmodelData[, growth_gm2 := growth/plotSize/10] %>%
     .[, mortality_gm2 := mortality/plotSize/10] %>%
     .[, netBiomassChng_gm2 := netBiomassChng/plotSize/10]
+  ## biomass (species biomass at the start of the interval; standBiomass is summed from it) in g/m2 too, the
+  ## units of LandR's cohort `B` that the models are applied to. It was left in kg per plot until Dec 2026, so
+  ## the biomass covariates scaled with plot size (x 2.5 on 0.04 ha plots, x 1 on 0.1 ha plots)
+  PSPmodelData[, biomass := biomass/plotSize/10]
+  ## a species cannot lose more than its starting biomass in an interval
+  overLost <- PSPmodelData[mortality_gm2 * periodLength > biomass * (1 + 1e-6)]
+  if (nrow(overLost))
+    stop("gmcsDataPrep: ", nrow(overLost), " species x interval rows lose more biomass than they started with; ",
+         "growth, mortality and biomass are not on the same basis")
 
   # Sum species-specific mortality, growth, and net biomass by plot and year
   # growth is set to 1 if it would be 0 (to avoid model error - anyway 0 growth is measurement error)
